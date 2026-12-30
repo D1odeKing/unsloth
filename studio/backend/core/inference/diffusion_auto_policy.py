@@ -20,6 +20,10 @@ _QUANT_STEADY_FACTOR: dict[str, float] = {
     "mxfp8": 0.58,
     "nvfp4": 0.33,
 }
+# Per-family overrides when non-Linear layers (e.g. U-Net Conv2d) stay dense: SDXL int8 measured 3145 / 4897 MiB.
+_FAMILY_QUANT_STEADY_FACTOR: dict[tuple[str, str], float] = {
+    ("sdxl", "int8"): 3145.0 / 4897.0,
+}
 
 # Measured residency over bf16 plus slack; 0.33 would keep a non-fitting model resident.
 _POLICY_STEADY_FACTOR: dict[str, float] = {
@@ -69,6 +73,8 @@ _FAMILY_BF16_GB: dict[str, tuple[float, float, float]] = {
     # Two DiTs resident; stored float8, so bf16 doubles the size.
     "ideogram-4": (37.2, 16.3, 0.2),
     "ideogram-4.6": (18.6, 16.3, 0.2),
+    # SDXL bf16-resident components (U-Net ~5.1 GB, dual CLIP ~1.6 GB, VAE ~0.2 GB).
+    "sdxl": (5.1, 1.6, 0.2),
 }
 
 # Hub download bytes over bf16-resident bytes; absent means bf16.
@@ -242,7 +248,8 @@ def estimate_dense_quant(
     if nvfp4_blocked(scheme):
         return None
     components = family_bf16_components_gb(fam, base_repo)
-    factor = _QUANT_STEADY_FACTOR.get(scheme)
+    fam_name = str(getattr(fam, "name", fam) or "").strip().lower()
+    factor = _FAMILY_QUANT_STEADY_FACTOR.get((fam_name, scheme), _QUANT_STEADY_FACTOR.get(scheme))
     if scheme == "nvfp4":
         factor = policy_steady_factor(fam, base_repo) or factor
     if components is None or factor is None:

@@ -217,16 +217,23 @@ def te_quant_needs_resident_weights(mode: Optional[str]) -> bool:
     return mode in _TE_TORCHAO_MODES
 
 
+_TORCHAO_QUANTIZE_IMPORTABLE_RESULT: Optional[bool] = None
+
+
 @lru_cache(maxsize = 1)
 def torchao_quantize_importable() -> bool:
     """Rejects the Windows ROCm stub, whose quantize_ is a no-op."""
+    global _TORCHAO_QUANTIZE_IMPORTABLE_RESULT
     try:
         from utils.torch_warmup import gate_torchao_import
         gate_torchao_import()
         from torchao.quantization import quantize_  # noqa: F401
     except Exception:  # noqa: BLE001 -- absent, broken build, missing native symbol
+        _TORCHAO_QUANTIZE_IMPORTABLE_RESULT = False
         return False
-    return not is_stubbed("torchao")
+    ok = not is_stubbed("torchao")
+    _TORCHAO_QUANTIZE_IMPORTABLE_RESULT = ok
+    return ok
 
 
 _TE_QUANT_REQUIREMENTS = {

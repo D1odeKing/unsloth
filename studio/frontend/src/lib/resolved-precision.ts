@@ -33,6 +33,21 @@ export function isDenseQuantKind(kind: string | null | undefined): boolean {
   );
 }
 
+/** U-Net families with opt-in int8 via transformer_quant (single files included). */
+export const UNET_QUANT_FAMILIES = ["sdxl"] as const;
+
+/** Whether a load of this kind may carry transformer_quant. A single file takes it only for supported U-Net
+ * families; before load the family is unknown (null), so the pick is sent and the backend decides. */
+export function takesTransformerQuant(
+  kind: string | null | undefined,
+  family?: string | null,
+): boolean {
+  if (isDenseQuantKind(kind)) return true;
+  if ((kind ?? "").trim().toLowerCase() !== "single_file") return false;
+  const name = (family ?? "").trim().toLowerCase();
+  return name === "" || (UNET_QUANT_FAMILIES as readonly string[]).includes(name);
+}
+
 export function isPrecisionRefusal(message: string): boolean {
   return /_quant='[^']*' could not be used/.test(message);
 }

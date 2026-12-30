@@ -403,6 +403,7 @@ import {
   resolvedSeedKey,
   resolvedRequestSelectValue,
   resolvedSelectValue,
+  takesTransformerQuant,
 } from "@/lib/resolved-precision";
 import { loadedMediaName } from "@/lib/loaded-media-name";
 import { loadedMediaVariant } from "@/lib/loaded-media-variant";
@@ -781,11 +782,13 @@ function withEngagedFamily(
   };
 }
 
-function sendsTransformerQuant(kind: string | null | undefined, repoId: string): boolean {
-  return (
-    isDenseQuantKind(kind) &&
-    curatedArtifactTakesDenseQuant(repoId, currentMediaCatalog().image) !== false
-  );
+function sendsTransformerQuant(
+  kind: string | null | undefined,
+  repoId: string,
+  family?: string | null,
+): boolean {
+  if (!isDenseQuantKind(kind)) return takesTransformerQuant(kind, family);
+  return curatedArtifactTakesDenseQuant(repoId, currentMediaCatalog().image) !== false;
 }
 
 function useImageModels({ hostClass, denseQuantSchemes, slowRows, mediaOffers }: MediaHost): ModelOption[] {
@@ -4795,7 +4798,12 @@ export function ImagesPage({
           engine: engineFor(repoId, opts, advanced),
           cpu_offload: advanced.cpu_offload,
           speed_mode: advanced.speed_mode,
-          transformer_quant: sendsTransformerQuant(opts.kind, repoId)
+          transformer_quant: sendsTransformerQuant(
+            opts.kind,
+            repoId,
+            advanced.family_override
+              ?? (status?.loaded && status.repo_id === repoId ? status.family : undefined),
+          )
             ? advanced.transformer_quant
             : undefined,
           text_encoder_quant: advanced.text_encoder_quant,
@@ -5136,7 +5144,12 @@ export function ImagesPage({
         engine: engineFor(repoId, opts, advanced),
         cpu_offload: advanced.cpu_offload,
         speed_mode: advanced.speed_mode,
-        transformer_quant: sendsTransformerQuant(opts.kind, repoId)
+        transformer_quant: sendsTransformerQuant(
+          opts.kind,
+          repoId,
+          advanced.family_override
+            ?? (status?.loaded && status.repo_id === repoId ? status.family : undefined),
+        )
           ? advanced.transformer_quant
           : undefined,
         text_encoder_quant: advanced.text_encoder_quant,
@@ -5150,7 +5163,7 @@ export function ImagesPage({
         ...componentFileFields(opts.kind, advanced.text_encoder_file, advanced.vae_file),
       };
     },
-    [engineFor],
+    [engineFor, status],
   );
   const requestDownloadPlan = useCallback(
     (...picked: Parameters<typeof downloadPlanBody>) => getDiffusionDownloadPlan(downloadPlanBody(...picked)),
@@ -7511,7 +7524,7 @@ export function ImagesPage({
         )}
       />
       {!status?.loaded
-      || (sendsTransformerQuant(status.model_kind, status.repo_id ?? "")
+      || (sendsTransformerQuant(status.model_kind, status.repo_id ?? "", status.family)
           && !isNativeEngineStatus(status)) ? (
         <PanelSelect
           label="Precision"

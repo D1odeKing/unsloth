@@ -3736,7 +3736,7 @@ def _holds_torchao_weights(module: Any) -> bool:
 def _pipe_denoisers_hold_torchao(pipe: Any) -> bool:
     return any(
         _holds_torchao_weights(getattr(pipe, name, None))
-        for name in ("transformer", "transformer_2", "unconditional_transformer")
+        for name in ("transformer", "transformer_2", "unconditional_transformer", "unet")
         if getattr(pipe, name, None) is not None
     )
 
@@ -10581,6 +10581,13 @@ def _retry_group_offload_lower(
     """One retry after an OOM while setting up group offload (another process can move VRAM between the plan's
     snapshot and placement): return every denoiser and text encoder to the host, empty the cache, and stream them
     with nothing kept resident. Returns the re-plan, or None (the caller refuses as before)."""
+    if (
+        getattr(pipe, "transformer", None) is None
+        and getattr(pipe, "unet", None) is not None
+        and _holds_torchao_weights(pipe.unet)
+    ):
+        # A torchao-quantized U-Net cannot be streamed via offload hooks.
+        return None
     modules = _setup_oom_retry_modules(pipe)
     refusal = _rocm_setup_oom_host_refusal(pipe, modules)
     if refusal is not None:

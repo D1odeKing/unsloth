@@ -859,6 +859,8 @@ from .diffusion_transformer_quant import (
     start_probe_table_prewarm,
     stored_denoiser_precision,
     transformer_is_quantised,
+    unet_int8_steady_mib,
+    unet_quant_refusal,
 )
 from .diffusion_native_quant import (
     keep_built_layers_on_card,
@@ -8072,7 +8074,22 @@ class DiffusionBackend:
             ):
                 # Without a base, judge network-free on a gate-lifted base; the loader refuses any other.
                 base_repo = nvfp4_gated_base(family_name)
-            if not dense_quant_supported_kind(model_kind):
+            if getattr(fam, "denoiser_attr", "transformer") == "unet":
+                reason = unet_quant_refusal(
+                    fam, target, pinned, kind = model_kind, lora = has_lora
+                )
+                if reason is None and not torchao_quantize_importable():
+                    reason = (
+                        "torchao is not importable on this install, and U-Net int8 is a torchao "
+                        "quantisation"
+                    )
+                if reason is None and _memory_request_forces_offload(memory_mode, cpu_offload):
+                    requested_memory = normalize_memory_mode(memory_mode) or "cpu_offload"
+                    reason = (
+                        f"'{requested_memory}' memory offloads the U-Net, and torchao int8 weights "
+                        "do not survive the offload hooks"
+                    )
+            elif not dense_quant_supported_kind(model_kind):
                 reason = dense_quant_unsupported_kind_reason(model_kind)
             elif family_name == MINIMAX_H3_IMAGE_FAMILY_NAME and model_kind == "pipeline":
                 # Own loader, no torch.compile: the torchao gates below do not apply.
@@ -11517,7 +11534,7 @@ class DiffusionBackend:
                 return None
             if not pipeline_seed_supported(fam):
                 return None
-            # A UNet denoiser (SDXL) has no dense quant scheme or seed: skip the scheme probe, a child process.
+            # A U-Net denoiser (SDXL) has no prequantized pipeline seed: skip the scheme probe child process.
             if getattr(fam, "denoiser_attr", "transformer") != "transformer" and not getattr(
                 fam, "prequant_repos", ()
             ):
@@ -14783,7 +14800,23 @@ class DiffusionBackend:
                     forced_offload = _memory_request_forces_offload(memory_mode, cpu_offload),
                     lora_active = _has_active_lora(loras),
                 )
-                if transformer_quant_pinned is not None and not dense_quant_supported_kind(kind):
+                unet_explicit_quant = (
+                    getattr(fam, "denoiser_attr", "transformer") == "unet"
+                    and transformer_quant_pinned is not None
+                    and kind in ("single_file", "pipeline")
+                )
+                if unet_explicit_quant:
+                    unet_refusal = unet_quant_refusal(
+                        fam,
+                        target,
+                        transformer_quant_pinned,
+                        kind = kind,
+                        lora = _has_active_lora(loras),
+                    )
+                    if unet_refusal is not None:
+                        transformer_quant_decline = unet_refusal
+                        transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                elif transformer_quant_pinned is not None and not dense_quant_supported_kind(kind):
                     transformer_quant_decline = dense_quant_unsupported_kind_reason(kind)
                     transformer_quant_decline_status = RESOLVED_UNSUPPORTED
                 elif (
@@ -16901,6 +16934,7 @@ class DiffusionBackend:
                     if (
                         pipe is not None
                         and kind == "pipeline"
+                        and getattr(fam, "denoiser_attr", "transformer") != "unet"
                         and transformer_quant_engaged is None
                         and normalize_transformer_quant(transformer_quant) is not None
                         and (dense_transformer_supported(target) or native_scheme is not None)
@@ -17270,6 +17304,130 @@ class DiffusionBackend:
                             try:
                                 clear_gpu_cache()
                             except Exception:  # noqa: BLE001 -- the refusal matters more than the sweep
+                                pass
+                            _refuse_pinned_precision()
+
+                    # Opt-in U-Net int8 W8A8 (SDXL single-file and pipeline) via the shared quantize_transformer path.
+                    if (
+                        pipe is not None
+                        and getattr(fam, "denoiser_attr", "transformer") == "unet"
+                        and kind in ("single_file", "pipeline")
+                        and transformer_quant_engaged is None
+                        and transformer_quant_pinned is not None
+                    ):
+                        unet_refusal = unet_quant_refusal(
+                            fam,
+                            target,
+                            transformer_quant_pinned,
+                            kind = kind,
+                            lora = _has_active_lora(loras),
+                        )
+                        if unet_refusal is not None:
+                            transformer_quant_decline = unet_refusal
+                            transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                        else:
+                            unet_blocker = dense_quant_blocker(pipe, include_unet = True)
+                            if unet_blocker is not None:
+                                transformer_quant_decline = unet_blocker
+                                transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                            else:
+                                bf16_plan = plan
+                                est = plan.estimates or {}
+                                model_mib = est.get("model_dense_mib")
+                                comp_mib = est.get("companion_dense_mib")
+                                te_mib = est.get("text_encoder_dense_mib")
+                                unet_dense_mib = (
+                                    max(0, int(model_mib) - int(comp_mib))
+                                    if model_mib is not None and comp_mib is not None
+                                    else None
+                                )
+                                steady_mib = unet_int8_steady_mib(
+                                    getattr(fam, "name", None), unet_dense_mib
+                                )
+                                if steady_mib is None:
+                                    transformer_quant_decline = (
+                                        "the U-Net's dense size is unknown here, so the int8 placement "
+                                        "cannot be priced"
+                                    )
+                                    transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                                else:
+                                    replanned = self._plan_memory(
+                                        target,
+                                        single_file_path,
+                                        base,
+                                        fam,
+                                        memory_mode,
+                                        cpu_offload,
+                                        kind = kind,
+                                        repo_id = repo_id,
+                                        fetch_base = fetch_base,
+                                        base_local_dir = _base_local_dir,
+                                        transformer_resident_override_mib = steady_mib,
+                                        companion_override_mib = int(comp_mib)
+                                        if comp_mib is not None
+                                        else None,
+                                        text_encoder_override_mib = int(te_mib)
+                                        if te_mib is not None
+                                        else None,
+                                        device_memory_override = plan.device_memory,
+                                        text_encoder_quant = text_encoder_quant,
+                                    )
+                                    if not plan_keeps_transformer_resident(replanned):
+                                        free_mib = getattr(replanned.device_memory, "free_mib", None)
+                                        free_note = (
+                                            f", {free_mib} MiB of GPU memory free"
+                                            if free_mib is not None
+                                            else ""
+                                        )
+                                        transformer_quant_decline = (
+                                            f"even at {transformer_quant_pinned} ({steady_mib} MiB) the "
+                                            f"U-Net would be offloaded ('{replanned.offload_policy}'{free_note}), "
+                                            "and torchao int8 weights do not survive the offload hooks"
+                                        )
+                                        transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                                    else:
+                                        scheme = quantize_transformer(
+                                            _DenoiserView(pipe, "unet"),
+                                            target,
+                                            mode = transformer_quant_pinned,
+                                            family = getattr(fam, "name", None),
+                                            base_repo = base,
+                                            fast_accum = transformer_quant_fast_accum,
+                                            logger = logger,
+                                        )
+                                        if scheme is not None:
+                                            transformer_quant_engaged = scheme
+                                            transformer_quant_decline = None
+                                            plan = replanned
+                                        else:
+                                            unet_mod = getattr(pipe, "unet", None)
+                                            if unet_mod is not None and transformer_is_quantised(
+                                                unet_mod
+                                            ):
+                                                pipe = None
+                                                try:
+                                                    clear_gpu_cache()
+                                                except Exception:  # noqa: BLE001
+                                                    pass
+                                                raise RuntimeError(
+                                                    f"transformer_quant='{transformer_quant_pinned}' converted "
+                                                    "part of the U-Net and then failed, leaving it neither dense "
+                                                    "nor usable. Reload with Precision set to Off."
+                                                )
+                                            plan = bf16_plan
+                                            transformer_quant_decline = (
+                                                f"'{transformer_quant_pinned}' did not engage on U-Net family "
+                                                f"'{getattr(fam, 'name', None)}' with this GPU; see the server log"
+                                            )
+                                            transformer_quant_decline_status = RESOLVED_UNSUPPORTED
+                        if (
+                            transformer_quant_engaged is None
+                            and not precision_fallback_allowed()
+                        ):
+                            pipe = None
+                            try:
+                                clear_gpu_cache()
+                            except Exception:  # noqa: BLE001
                                 pass
                             _refuse_pinned_precision()
 

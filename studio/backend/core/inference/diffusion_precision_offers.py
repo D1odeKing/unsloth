@@ -165,7 +165,10 @@ def transformer_refusal(
     task: Optional[str] = None,
     target: Any = None,
 ) -> Optional[str]:
-    if fam is None or model_kind != "pipeline" or precision_fallback_allowed():
+    if fam is None or precision_fallback_allowed():
+        return None
+    attr = getattr(fam, "denoiser_attr", "transformer")
+    if model_kind != "pipeline" and not (attr == "unet" and model_kind == "single_file"):
         return None
     name = _name(fam)
     if getattr(fam, "modular_workflow", None):
@@ -182,8 +185,25 @@ def transformer_refusal(
         if scheme in H3_IMAGE_SCHEMES:
             return None
         return f"{_label(fam)} runs {' or '.join(s.upper() for s in H3_IMAGE_SCHEMES)} transformer weights only"
-    attr = getattr(fam, "denoiser_attr", "transformer")
     if attr != "transformer":
+        if attr == "unet" and model_kind in ("pipeline", "single_file"):
+            from . import diffusion_transformer_quant as tq
+
+            if target is None:
+                if tq.unet_int8_disabled():
+                    return f"{tq.UNET_INT8_ENV}=0 keeps the U-Net at its load precision"
+                if scheme not in tq.UNET_INT8_SCHEMES or name not in tq.UNET_INT8_FAMILIES:
+                    return (
+                        f"{_label(fam)} has a {attr}, and Studio's opt-in U-Net path runs "
+                        f"{', '.join(s.upper() for s in tq.UNET_INT8_SCHEMES)} on SDXL only"
+                    )
+                unavail = tq.torchao_known_unavailable_reason()
+                if unavail is not None:
+                    return f"torchao is unavailable ({unavail}), and U-Net int8 is a torchao quantisation"
+                return None
+            return tq.unet_quant_refusal(
+                fam, target, scheme, kind = model_kind, allow_cuda_init = False
+            )
         return f"{_label(fam)} has a {attr}, and Studio's low precisions cover transformers only"
     if target is None:
         return None

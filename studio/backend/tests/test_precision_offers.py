@@ -325,7 +325,9 @@ def test_the_transformer_list_names_what_a_model_or_a_kind_of_card_cannot_take(c
         assert "only INT8 and FP8 are published" in h3["nvfp4"] and h3["mxfp8"]
     image = _transformer(IMAGE["minimax-h3-image"], target)
     assert image["int8"] is None and image["fp8"] is None and image["nvfp4"] and image["mxfp8"]
-    assert all("unet" in reason for reason in _transformer(IMAGE["sdxl"], target).values())
+    sdxl = _transformer(IMAGE["sdxl"], target)
+    assert sdxl["int8"] is None
+    assert sdxl["fp8"] and sdxl["nvfp4"] and sdxl["mxfp8"]
     assert not any(_transformer(IMAGE["flux.1"], target).values())
     amd = _transformer(IMAGE["flux.1"], card("amd"))
     assert amd["int8"] is None and amd["fp8"] is None and amd["nvfp4"] and amd["mxfp8"]

@@ -16,6 +16,7 @@ import {
   resolvedBadge,
   resolvedSeedKey,
   resolvedSelectValue,
+  takesTransformerQuant,
 } from "../src/lib/resolved-precision.ts";
 
 const QUANT_OPTIONS = ["auto", "none", "int8", "fp8", "nvfp4", "mxfp8"] as const;
@@ -438,4 +439,16 @@ test("records and backends without a placement show no placement and keep the me
   assert.equal(memoryRecipeValue("auto", "group"), "auto (group offload)");
   assert.equal(memoryRecipeValue(null, "model"), "model offload");
   assert.equal(memoryRecipeValue("fast", "none"), "fast");
+});
+
+test("takesTransformerQuant allows single-file SDXL and unknown pre-load single files, but not non-SDXL single files", () => {
+  assert.equal(takesTransformerQuant("pipeline"), true);
+  assert.equal(takesTransformerQuant("gguf"), true);
+  assert.equal(takesTransformerQuant("single_file"), true);
+  assert.equal(takesTransformerQuant("single_file", null), true);
+  assert.equal(takesTransformerQuant("single_file", "sdxl"), true);
+  assert.equal(takesTransformerQuant("single_file", "SDXL"), true);
+  assert.equal(takesTransformerQuant("single_file", "flux.1"), false);
+  assert.equal(takesTransformerQuant("single_file", "z-image"), false);
+  assert.equal(takesTransformerQuant("unknown", "sdxl"), false);
 });

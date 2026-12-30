@@ -780,7 +780,8 @@ def apply_speed_optims(
 
     if applied["compiled"]:
         applied["int8_gemm"] = any(
-            bool(getattr(t, "_unsloth_int8_gemm", 0)) for t in _denoiser_dits(pipe)
+            bool(getattr(t, "_unsloth_int8_gemm", 0))
+            for t in (_denoiser_dits(pipe) or [m for m in [_denoiser_unet(pipe)] if m is not None])
         )
 
     if applied["compiled"] and _vae_decode_compile_allowed(pipe, mode):
@@ -893,7 +894,7 @@ def _install_eager_int8_gemm(
         _warn(logger, "int8 eager gemm", exc)
         return False
     engaged = False
-    for transformer in _denoiser_dits(pipe):
+    for transformer in _denoiser_dits(pipe) or [m for m in [_denoiser_unet(pipe)] if m is not None]:
         if bool(getattr(transformer, "_unsloth_int8_gemm", 0)) or not candidates(transformer):
             continue
         try:
@@ -1066,7 +1067,7 @@ def engage_pinned_denoisers(
     except Exception as exc:  # noqa: BLE001 - optimisation only
         _warn(logger, "int8 fused-dequant gemm", exc)
         return applied
-    for transformer in _denoiser_dits(pipe):
+    for transformer in _denoiser_dits(pipe) or [m for m in [_denoiser_unet(pipe)] if m is not None]:
         try:
             transformer._unsloth_int8_gemm = install_int8_gemm(
                 transformer, logger, offload_active = False
@@ -1074,7 +1075,8 @@ def engage_pinned_denoisers(
         except Exception as exc:  # noqa: BLE001 - optimisation only
             _warn(logger, "int8 fused-dequant gemm", exc)
     applied["int8_gemm"] = any(
-        bool(getattr(t, "_unsloth_int8_gemm", 0)) for t in _denoiser_dits(pipe)
+        bool(getattr(t, "_unsloth_int8_gemm", 0))
+        for t in (_denoiser_dits(pipe) or [m for m in [_denoiser_unet(pipe)] if m is not None])
     )
     return applied
 
@@ -1401,7 +1403,9 @@ def _denoiser_dits(pipe: Any) -> list:
 def int8_gemm_live(pipe: Any, optims: Any) -> list:
     """Drops int8_gemm once a deferred install's first-forward probe swapped nothing."""
     optims = list(optims or ())
-    live = any(bool(getattr(t, "_unsloth_int8_gemm", 0)) for t in _denoiser_dits(pipe))
+    live = any(bool(getattr(t, "_unsloth_int8_gemm", 0)) for t in _denoiser_dits(pipe)) or bool(
+        getattr(getattr(pipe, "unet", None), "_unsloth_int8_gemm", 0)
+    )
     for key in ("int8_gemm", "int8_gemm_eager", "int8_gemm_streamed"):
         if key in optims and not live:
             optims.remove(key)
@@ -1575,6 +1579,10 @@ def _compile_repeated_blocks(
             unet_kwargs["mode"] = "max-autotune-no-cudagraphs"
         if filter_reductions:
             pin_reduction_configs(unet_kwargs, logger)
+        # An int8 U-Net carries torchao Linears: fused-dequant GEMM must precede the compile trace.
+        _install_unet_int8_gemm(
+            unet, logger, offload_active = offload_active, denoiser_offloaded = denoiser_offloaded
+        )
         if unet_compiles_regionally(unet, max_autotune = max_autotune):
             return _compile_unet_blocks(unet, unet_kwargs, logger)
         try:
@@ -1725,6 +1733,32 @@ def unet_compiles_regionally(unet: Any, *, max_autotune: bool = False) -> bool:
 
 
 _UNET_RECOMPILE_LIMIT = 256
+
+
+def _install_unet_int8_gemm(
+    unet: Any,
+    logger: Any,
+    *,
+    offload_active: bool,
+    denoiser_offloaded: Optional[bool],
+) -> int:
+    """Install the fused-dequant int8 GEMM on an int8 U-Net's torchao Linears; 0 for dense or offloaded."""
+    if getattr(unet, "_unsloth_runtime_quant", None) != "int8" or getattr(
+        unet, "_unsloth_int8_gemm", 0
+    ):
+        return int(getattr(unet, "_unsloth_int8_gemm", 0) or 0)
+    moved = offload_active if denoiser_offloaded is None else bool(denoiser_offloaded)
+    if moved:
+        return 0
+    try:
+        from .diffusion_int8_gemm import install as install_int8_gemm
+
+        count = install_int8_gemm(unet, logger, offload_active = False)
+        unet._unsloth_int8_gemm = count
+        return count
+    except Exception as exc:  # noqa: BLE001 - optimisation only, torchao's path stays
+        _warn(logger, "int8 fused-dequant gemm (unet)", exc)
+        return 0
 
 
 def _compile_unet_blocks(unet: Any, unet_kwargs: dict[str, Any], logger: Any) -> bool:
@@ -2539,6 +2573,9 @@ def _quantised_projections(pipe: Any) -> bool:
     for model in (*_denoiser_dits(pipe), getattr(pipe, "unet", None)):
         if model is None or not callable(getattr(model, "modules", None)):
             continue
+        # torchao int8 U-Net Linears: QKV fusion would widen them into a dense to_qkv.
+        if model is getattr(pipe, "unet", None) and getattr(model, "_unsloth_runtime_quant", None):
+            return True
         try:
             if any(
                 is_native_linear(m) or is_packed_block_linear(m) or is_grouped_linear(m)
@@ -2557,6 +2594,9 @@ def _layerwise_cast_projections(pipe: Any) -> bool:
     for model in (*_denoiser_dits(pipe), getattr(pipe, "unet", None)):
         if model is None or not callable(getattr(model, "modules", None)):
             continue
+        # torchao int8 U-Net Linears: QKV fusion would widen them into a dense to_qkv.
+        if model is getattr(pipe, "unet", None) and getattr(model, "_unsloth_runtime_quant", None):
+            return True
         try:
             for m in model.modules():
                 reg = getattr(m, "_diffusers_hook", None)

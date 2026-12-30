@@ -1483,6 +1483,13 @@ _FAMILIES: tuple[DiffusionFamily, ...] = (
         textual_inversion = "sdxl",
         label = "SDXL",
         profile = FamilyProfile(
+            int8_exclude_tokens = (
+                "time_embedding",
+                "add_embedding",
+                "time_emb_proj",
+                "attn2.to_k",
+                "attn2.to_v",
+            ),
             preview_factors = "sdxl",
             auto_static_skip = (
                 ("stabilityai/stable-diffusion-xl-base-1.0", (("max", 2), ("steps", 25))),

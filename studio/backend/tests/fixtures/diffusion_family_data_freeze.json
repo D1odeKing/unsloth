@@ -4067,7 +4067,12 @@
      "guidance_embed",
      "time_text_embed",
      "pooled",
-     "time_embed"
+     "time_embed",
+     "time_embedding",
+     "add_embedding",
+     "time_emb_proj",
+     "attn2.to_k",
+     "attn2.to_v"
     ],
     "pad": [],
     "runtime_quant": [],
@@ -5130,6 +5135,13 @@
     "add_v_proj",
     "to_add_out",
     "txt_mlp"
+   ],
+   "sdxl": [
+    "time_embedding",
+    "add_embedding",
+    "time_emb_proj",
+    "attn2.to_k",
+    "attn2.to_v"
    ]
   },
   "int8_family_pad": {

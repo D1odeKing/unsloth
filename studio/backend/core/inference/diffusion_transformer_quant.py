@@ -906,6 +906,9 @@ def _probed_unusable(scheme: str, card: Optional[str]) -> bool:
     return isinstance(table, dict) and table.get(scheme) is False
 
 
+_DEFAULT_PROBED_UNUSABLE = _probed_unusable
+
+
 def _denied_precision_reason(family: Optional[str], scheme: str, base_repo: Optional[str]) -> str:
     if scheme == TQ_NVFP4:
         failure = _nvfp4_gate_failure(family)
@@ -1062,6 +1065,32 @@ def precision_options(
 _TORCHAO_UNAVAILABLE: Optional[tuple[Optional[str]]] = None
 
 
+def torchao_known_unavailable_reason() -> Optional[str]:
+    """Cheap, non-importing check used by offer/refusal paths (never imports torchao)."""
+    if _TORCHAO_UNAVAILABLE is not None:
+        return _TORCHAO_UNAVAILABLE[0]
+    dp = _sys.modules.get(f"{__package__}.diffusion_precision")
+    if dp is not None:
+        try:
+            if (
+                dp.torchao_quantize_importable.cache_info().currsize > 0
+                and getattr(dp, "_TORCHAO_QUANTIZE_IMPORTABLE_RESULT", None) is False
+            ):
+                return "torchao.quantization.quantize_ failed to import"
+        except Exception:  # noqa: BLE001 - unreadable cache info: fall through to spec check
+            pass
+    if is_stubbed("torchao"):
+        return "this platform ships a torchao stub whose quantize_ is a no-op"
+    import importlib.util
+
+    try:
+        if importlib.util.find_spec("torchao") is None:
+            return "torchao is not installed"
+    except Exception:  # noqa: BLE001 - unreadable import state: let the load-time check decide
+        return None
+    return None
+
+
 def torchao_unavailable_reason() -> Optional[str]:
     """An import failure must not read as a GPU lacking kernels."""
     global _TORCHAO_UNAVAILABLE
@@ -1191,8 +1220,20 @@ def dense_quant_unsupported_kind_reason(model_kind: Optional[str]) -> str:
     )
 
 
-# Both Ideogram branches must use the same precision.
+# Both Ideogram branches must use the same precision; U-Net is opt-in via include_unet=True.
 DENOISER_ATTRS: tuple[str, ...] = ("transformer", "unconditional_transformer")
+DENOISER_ATTRS_WITH_UNET: tuple[str, ...] = ("transformer", "unconditional_transformer", "unet")
+
+# "0" disables opt-in int8 W8A8 on U-Net denoisers (SDXL).
+UNET_INT8_ENV = "UNSLOTH_DIFFUSION_UNET_QUANT"
+UNET_INT8_FAMILIES: frozenset[str] = frozenset({"sdxl"})
+UNET_INT8_SCHEMES: tuple[str, ...] = (TQ_INT8,)
+UNET_INT8_BLOCK_TOKEN = ".transformer_blocks."
+UNET_INT8_MIN_FEATURES = 512
+UNET_INT8_DIVISIBLE = 64
+UNET_INT8_MIN_CAPABILITY = (8, 0)
+# Steady int8 / bf16 size ratio when transformer-block Linears convert and convs stay dense (3145 / 4897 MiB on 4060).
+UNET_INT8_STEADY_RATIO: dict[str, float] = {"sdxl": 3145.0 / 4897.0}
 
 _DENSE_PARAM_DTYPE_NAMES = ("bfloat16", "float32")
 
@@ -1201,6 +1242,10 @@ class DenoiserView:
     def __init__(self, pipe: Any, attr: str) -> None:
         object.__setattr__(self, "_pipe", pipe)
         object.__setattr__(self, "_attr", attr)
+
+    @property
+    def is_unet(self) -> bool:
+        return object.__getattribute__(self, "_attr") == "unet"
 
     @property
     def transformer(self) -> Any:
@@ -1212,13 +1257,127 @@ class DenoiserView:
         return getattr(object.__getattribute__(self, "_pipe"), name)
 
 
-def denoiser_modules(pipe: Any) -> tuple[tuple[str, Any], ...]:
+def denoiser_modules(pipe: Any, *, include_unet: bool = False) -> tuple[tuple[str, Any], ...]:
     found = []
-    for attr in DENOISER_ATTRS:
+    attrs = DENOISER_ATTRS_WITH_UNET if include_unet else DENOISER_ATTRS
+    for attr in attrs:
         module = getattr(pipe, attr, None)
         if module is not None:
             found.append((attr, module))
     return tuple(found)
+
+
+def unet_int8_disabled() -> bool:
+    return (_os.environ.get(UNET_INT8_ENV) or "").strip().lower() in ("0", "off", "false", "no")
+
+
+def unet_int8_steady_mib(family: Optional[str], dense_unet_mib: Optional[int]) -> Optional[int]:
+    """Resident U-Net MiB after opt-in int8 conversion, from its dense size; None when unknown."""
+    ratio = UNET_INT8_STEADY_RATIO.get(str(family or "").strip().lower())
+    if ratio is None or not dense_unet_mib or dense_unet_mib <= 0:
+        return None
+    return max(1, int(round(int(dense_unet_mib) * ratio)))
+
+
+def unet_quant_refusal(
+    fam: Any,
+    target: Any,
+    requested: Optional[str],
+    *,
+    kind: Optional[str] = None,
+    lora: bool = False,
+    allow_cuda_init: bool = True,
+) -> Optional[str]:
+    """Why an explicit scheme cannot quantise this U-Net family here, or None when it can."""
+    scheme = (requested or "").strip().lower()
+    name = str(getattr(fam, "name", "") or "")
+    if (getattr(fam, "denoiser_attr", "transformer") or "transformer") != "unet":
+        return f"'{name}' denoises with a transformer, not a U-Net"
+    if unet_int8_disabled():
+        return f"{UNET_INT8_ENV}=0 keeps the U-Net at its load precision"
+    if scheme == TQ_FP8:
+        return (
+            "fp8 on the U-Net measured slower than int8 W8A8 with higher output error; use int8"
+        )
+    if scheme not in UNET_INT8_SCHEMES:
+        return (
+            f"the opt-in U-Net path runs {', '.join(UNET_INT8_SCHEMES)} only; "
+            f"'{requested}' covers transformers"
+        )
+    if name.strip().lower() not in UNET_INT8_FAMILIES:
+        return (
+            f"U-Net int8 is measured on {', '.join(sorted(UNET_INT8_FAMILIES))} only, not '{name}'"
+        )
+    if kind is not None and kind not in ("single_file", "pipeline"):
+        return f"U-Net int8 applies to single-file and pipeline loads, not a '{kind}' load"
+    if lora:
+        return (
+            "U-Net int8 does not carry LoRA adapters yet; load without adapters or with Precision set to Off"
+        )
+    if not dense_transformer_supported(target):
+        return dense_transformer_unsupported_reason(target)
+    cap = getattr(target, "capability", None)
+    if cap is None:
+        probe_cap = allow_cuda_init or _capability is not _DEFAULT_CAPABILITY
+        if not probe_cap:
+            try:
+                import torch
+
+                probe_cap = bool(torch.cuda.is_initialized())
+            except Exception:  # noqa: BLE001
+                probe_cap = False
+        if probe_cap:
+            cap = _capability(getattr(target, "ordinal", None))
+    if cap is not None and cap < UNET_INT8_MIN_CAPABILITY:
+        return (
+            "U-Net int8 needs int8 tensor cores (compute capability 8.0+)"
+            + f"; this GPU is sm_{cap[0]}{cap[1]}"
+        )
+    if cap is None and allow_cuda_init:
+        return "U-Net int8 needs int8 tensor cores (compute capability 8.0+)"
+    unavail = torchao_known_unavailable_reason()
+    if unavail is not None:
+        return f"torchao is unavailable ({unavail}), and U-Net int8 is a torchao quantisation"
+    try:
+        card = _precision_card_key(
+            getattr(target, "device", None), getattr(target, "ordinal", None)
+        )
+    except Exception:  # noqa: BLE001 - unreadable card: skip cached probe lookup
+        card = None
+    probe_ok = allow_cuda_init or _probed_unusable is not _DEFAULT_PROBED_UNUSABLE
+    if not probe_ok:
+        try:
+            import torch
+
+            probe_ok = bool(torch.cuda.is_initialized())
+        except Exception:  # noqa: BLE001
+            probe_ok = False
+    if card and probe_ok and _probed_unusable(scheme, card):
+        return (
+            f"{scheme.upper()} failed this GPU's kernel probe: the GEMM this scheme needs did not run here"
+        )
+    return None
+
+
+def unet_linear_filter(family: Optional[str] = None) -> Callable[[Any, str], bool]:
+    """Selects bf16 transformer-block Linears for U-Net int8; convs, norms, embeddings, and small rows stay dense."""
+    exclude = exclude_tokens_for_scheme(TQ_INT8, family) + (
+        "time_embedding",
+        "add_embedding",
+        "time_emb_proj",
+        "lora_",
+    )
+    base = make_filter_fn(
+        UNET_INT8_MIN_FEATURES,
+        exclude_name_tokens = exclude,
+        require_bf16 = True,
+        require_divisible = UNET_INT8_DIVISIBLE,
+    )
+
+    def keep(module: Any, fqn: str = "") -> bool:
+        return UNET_INT8_BLOCK_TOKEN in f".{fqn}" and base(module, fqn)
+
+    return keep
 
 
 SOURCE_PRECISION_ATTR = "_unsloth_source_precision"
@@ -1343,8 +1502,10 @@ def _module_quantised_marker(module: Any, *, allow_float16: bool = False) -> Opt
     return None
 
 
-def dense_quant_blocker(pipe: Any, *, allow_float16: bool = False) -> Optional[str]:
-    denoisers = denoiser_modules(pipe)
+def dense_quant_blocker(
+    pipe: Any, *, allow_float16: bool = False, include_unet: bool = False
+) -> Optional[str]:
+    denoisers = denoiser_modules(pipe, include_unet = include_unet)
     if not denoisers:
         return (
             "this pipeline has no transformer to quantise (its denoiser is a UNet, which the "
@@ -2192,6 +2353,9 @@ def _capability(ordinal: Optional[int] = None) -> Optional[tuple[int, int]]:
         return None
 
 
+_DEFAULT_CAPABILITY = _capability
+
+
 def _scheme_supported(
     scheme: str,
     device: str,
@@ -2791,6 +2955,93 @@ def make_filter_fn(
     return filter_fn
 
 
+def _quantize_unet(
+    unet: Any,
+    target: Any,
+    *,
+    mode: Optional[str],
+    family: Optional[str],
+    fast_accum: Optional[bool],
+    logger: Any,
+) -> Optional[str]:
+    """Opt-in int8 W8A8 on a U-Net's transformer-block Linears through the shared torchao config."""
+    import time
+
+    normalized = normalize_transformer_quant(mode)
+    if normalized != TQ_INT8:
+        return None
+    if unet is None or unet_int8_disabled():
+        return None
+    fam_key = str(family or "").strip().lower()
+    if fam_key not in UNET_INT8_FAMILIES:
+        return None
+    if not dense_transformer_supported(target):
+        return None
+    cap = _capability(getattr(target, "ordinal", None))
+    if cap is None or cap < UNET_INT8_MIN_CAPABILITY:
+        return None
+    existing = getattr(unet, "_unsloth_runtime_quant", None)
+    if existing:
+        return str(existing)
+
+    from torchao.quantization import quantize_
+
+    keep = unet_linear_filter(fam_key)
+    targets = [module for name, module in unet.named_modules() if name and keep(module, name)]
+    if not targets:
+        return None
+    config = _make_quant_config(TQ_INT8, fast_accum = fast_accum)
+    device = getattr(target, "torch_device", None) or getattr(target, "device", None)
+    t0 = time.perf_counter()
+    try:
+        _hop_each(targets, _hop_device(device), lambda module: quantize_(module, config))
+    except Exception as exc:  # noqa: BLE001 - clean miss stays dense; partial conversion raises
+        raise_if_load_stopped()
+        if transformer_is_quantised(unet):
+            raise RuntimeError(
+                f"U-Net {TQ_INT8} quantisation failed part-way ({type(exc).__name__}: {exc}); the "
+                "U-Net is neither dense nor usable. Reload with Precision set to Off."
+            ) from exc
+        _warn(logger, TQ_INT8, exc)
+        return None
+    converted = sum(1 for module in targets if transformer_is_quantised(module))
+    if converted == 0:
+        _warn(logger, TQ_INT8, RuntimeError("quantize_ left all U-Net target weights dense"))
+        return None
+    if converted < len(targets):
+        raise RuntimeError(
+            f"U-Net {TQ_INT8} quantisation converted only {converted} of {len(targets)} target "
+            "Linears, leaving the U-Net neither dense nor usable. Reload with Precision set to Off."
+        )
+    try:
+        unet._unsloth_runtime_quant = TQ_INT8
+        unet._unsloth_runtime_quant_info = {
+            "scheme": TQ_INT8,
+            "family": family,
+            "scope": "transformer_blocks",
+            "min_features": UNET_INT8_MIN_FEATURES,
+            "exclude_name_tokens": list(
+                exclude_tokens_for_scheme(TQ_INT8, fam_key)
+                + ("time_embedding", "add_embedding", "time_emb_proj", "lora_")
+            ),
+            "require_divisible": UNET_INT8_DIVISIBLE,
+            "linears": converted,
+        }
+    except Exception:  # noqa: BLE001 - markers are best-effort
+        pass
+    if logger is not None:
+        logger.info(
+            "diffusion.transformer_quant: %s W8A8 on %d U-Net transformer-block Linears in %.1f s "
+            "(convs, norms, embeddings, proj_in/out and text K/V stay %s; %s=0 disables)",
+            TQ_INT8,
+            converted,
+            time.perf_counter() - t0,
+            str(getattr(target, "dtype", "bf16")).replace("torch.", ""),
+            UNET_INT8_ENV,
+        )
+    return TQ_INT8
+
+
 def quantize_transformer(
     pipe: Any,
     target: Any,
@@ -2804,6 +3055,24 @@ def quantize_transformer(
     offload: bool = False,
     act_int8: Optional[bool] = None,
 ) -> Optional[str]:
+    if isinstance(pipe, DenoiserView) and pipe.is_unet:
+        return _quantize_unet(
+            pipe.transformer,
+            target,
+            mode = mode,
+            family = family,
+            fast_accum = fast_accum,
+            logger = logger,
+        )
+    if getattr(pipe, "transformer", None) is None and getattr(pipe, "unet", None) is not None:
+        return _quantize_unet(
+            getattr(pipe, "unet", None),
+            target,
+            mode = mode,
+            family = family,
+            fast_accum = fast_accum,
+            logger = logger,
+        )
     native = native_quant_scheme(target, mode, family = family, offload = offload)
     fp16_card_scheme = fp16_card_native_scheme(target, mode, family) if native is None else None
     fp16_card = fp16_card_scheme is not None
