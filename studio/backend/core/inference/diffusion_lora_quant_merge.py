@@ -112,16 +112,20 @@ def _group(module: Any) -> int:
 
 
 def _mergeable_module(module: Any) -> bool:
-    """Plain or ConvRot Linear with a registered Parameter weight; computed views drop writes."""
+    """Plain / ConvRot Linear or dense groups=1 Conv2d with a registered Parameter weight."""
     import torch
 
     from .diffusion_convrot import is_rotated_linear
 
-    return (
-        isinstance(module, torch.nn.Linear)
-        and (type(module) is torch.nn.Linear or is_rotated_linear(module))
-        and isinstance(module._parameters.get("weight"), torch.nn.Parameter)
-    )
+    if isinstance(module, torch.nn.Linear):
+        return (type(module) is torch.nn.Linear or is_rotated_linear(module)) and isinstance(
+            module._parameters.get("weight"), torch.nn.Parameter
+        )
+    if type(module) is torch.nn.Conv2d:
+        return int(getattr(module, "groups", 1)) == 1 and isinstance(
+            module._parameters.get("weight"), torch.nn.Parameter
+        )
+    return False
 
 
 def _dequant(module: Any, kind: str, group: int, device: Any) -> Any:
@@ -202,6 +206,9 @@ def _delta(term: _Term, device: Any) -> Any:
     b = term.b.to(device = device, dtype = torch.float32)
     if term.kind == "lora":
         out = b @ a
+    elif term.kind == "conv":
+        # Standard PEFT Conv2d LoRA delta: (out, r, 1, 1) composed with (r, in, kh, kw) -> (out, in, kh, kw).
+        out = torch.nn.functional.conv2d(a.transpose(0, 1), b).transpose(0, 1)
     else:
         out = torch.kron(a, b)
         if term.rows is not None:
@@ -213,7 +220,9 @@ def _peft_terms(layer: Any) -> Optional[list]:
     import torch
 
     base = layer.get_base_layer()
-    if not isinstance(base, torch.nn.Linear) or getattr(layer, "fan_in_fan_out", False):
+    is_linear = isinstance(base, torch.nn.Linear)
+    is_conv = type(base) is torch.nn.Conv2d and int(getattr(base, "groups", 1)) == 1
+    if (not is_linear and not is_conv) or getattr(layer, "fan_in_fan_out", False):
         return None
     out = []
     for adapter in getattr(layer, "active_adapters", None) or ():
@@ -225,12 +234,131 @@ def _peft_terms(layer: Any) -> Optional[list]:
             return None
         a = layer.lora_A[adapter].weight.detach()
         b = layer.lora_B[adapter].weight.detach()
-        # set_adapter_weights ran at weight 1 before this read: scaling is the adapter's own alpha / r.
-        out.append(_Term(adapter, "lora", a.cpu(), b.cpu(), float(layer.scaling[adapter])))
+        if is_conv:
+            # Supported LoCon layout: dense Conv2d with 1x1 B factor matching base weight shape.
+            if (
+                a.dim() != 4
+                or b.dim() != 4
+                or tuple(b.shape[2:]) != (1, 1)
+                or a.shape[0] != b.shape[1]
+                or (b.shape[0], a.shape[1], a.shape[2], a.shape[3]) != tuple(base.weight.shape)
+            ):
+                return None
+            out.append(_Term(adapter, "conv", a.cpu(), b.cpu(), float(layer.scaling[adapter])))
+        else:
+            # set_adapter_weights ran at weight 1 before this read: scaling is the adapter's own alpha / r.
+            out.append(_Term(adapter, "lora", a.cpu(), b.cpu(), float(layer.scaling[adapter])))
     return out
 
 
-def plan(pipe: Any, denoisers: list) -> Optional[list]:
+def _side_text_encoders(pipe: Any) -> list:
+    out = []
+    for name, component in (getattr(pipe, "components", None) or {}).items():
+        if not str(name).startswith("text_encoder") or component is None:
+            continue
+        if callable(getattr(component, "modules", None)):
+            out.append(component)
+    return out
+
+
+def _side_text_encoder_ids(pipe: Any) -> set[int]:
+    ids: set[int] = set()
+    for component in _side_text_encoders(pipe):
+        ids.update(id(m) for m in component.modules())
+    return ids
+
+
+def _side_adapter_names(pipe: Any) -> set[str]:
+    """Adapter names that still exist on retained side text encoders (PEFT or LoKR)."""
+    from . import diffusion_lora_files as lora_files
+
+    names: set[str] = set()
+    side_ids: set[int] = set()
+    for component in _side_text_encoders(pipe):
+        for module in component.modules():
+            side_ids.add(id(module))
+            lora_a = getattr(module, "lora_A", None)
+            if isinstance(lora_a, dict) or hasattr(lora_a, "keys"):
+                names.update(str(k) for k in lora_a.keys())
+    kron_map = pipe.__dict__.get(lora_files.KRON_ATTR)
+    if isinstance(kron_map, dict):
+        for adapter_name, adapters in kron_map.items():
+            for adapter in adapters:
+                base = adapter.wrapper.get_base_layer()
+                if id(base) in side_ids or id(adapter.wrapper) in side_ids:
+                    names.add(str(adapter_name))
+                    break
+    return names
+
+
+def _set_side_adapter_weights(
+    pipe: Any,
+    weights: dict,
+    *,
+    include_names: Any = (),
+) -> None:
+    """Scale only adapter names still attached on text encoders; skip when none survive."""
+    from . import diffusion_lora_files as lora_files
+
+    attached = _side_adapter_names(pipe)
+    if not attached:
+        return
+    ordered = list(dict.fromkeys((*include_names, *weights.keys())))
+    target_names = [n for n in ordered if n in attached]
+    if target_names:
+        lora_files.set_adapter_weights(
+            pipe, target_names, [float(weights.get(n, 0.0)) for n in target_names]
+        )
+
+
+def _side_encoders_have_adapters_or_hooks(pipe: Any, offload_groups_fn: Any) -> bool:
+    for component in _side_text_encoders(pipe):
+        if offload_groups_fn(component):
+            return True
+        for module in component.modules():
+            if hasattr(module, "lora_A"):
+                return True
+    return False
+
+
+def _unload_denoiser_adapters(pipe: Any, denoisers: list) -> None:
+    """Remove PEFT and LoKR wrappers ONLY from ``denoisers``, leaving text-encoder adapters active."""
+    from . import diffusion_lora_files as lora_files
+
+    root_ids = {id(m) for d in denoisers for m in d.modules()}
+    # Remove denoiser-owned LoKR wrappers while keeping any non-denoiser Kron adapters.
+    kron_map = pipe.__dict__.get(lora_files.KRON_ATTR)
+    if isinstance(kron_map, dict):
+        for adapter_name in list(kron_map):
+            kept = []
+            for adapter in kron_map[adapter_name]:
+                base = adapter.wrapper.get_base_layer()
+                if id(base) in root_ids or id(adapter.wrapper) in root_ids:
+                    adapter.remove()
+                else:
+                    kept.append(adapter)
+            if kept:
+                kron_map[adapter_name] = kept
+            else:
+                kron_map.pop(adapter_name, None)
+    # Remove PEFT wrappers inside denoisers only (restoring base layers in place).
+    for root in denoisers:
+        for parent in list(root.modules()):
+            for attr, child in list(parent.named_children()):
+                if hasattr(child, "lora_A") and callable(getattr(child, "get_base_layer", None)):
+                    setattr(parent, attr, child.get_base_layer())
+        root.__dict__.pop("peft_config", None)
+        root.__dict__.pop("_hf_peft_config_loaded", None)
+    # Restore requires_grad on denoiser base weights if diffusers/PEFT froze them.
+    try:
+        lora_files._restore_requires_grad(pipe)
+    except Exception:  # noqa: BLE001 - best-effort restore
+        pass
+
+
+def plan(
+    pipe: Any, denoisers: list, *, keep_side_adapters: bool = False
+) -> Optional[list]:
     from . import diffusion_lora_files as lora_files
 
     ids = {
@@ -238,6 +366,7 @@ def plan(pipe: Any, denoisers: list) -> Optional[list]:
         for d in denoisers
         for n, m in d.named_modules()
     }
+    side_ids = _side_text_encoder_ids(pipe) if keep_side_adapters else set()
     layers: dict[int, _Layer] = {}
     order = itertools.count()
     for component in (getattr(pipe, "components", None) or {}).values():
@@ -247,7 +376,9 @@ def plan(pipe: Any, denoisers: list) -> Optional[list]:
         for m in modules():
             if hasattr(m, "lora_A") and callable(getattr(m, "get_base_layer", None)):
                 if id(m) not in ids:
-                    return None  # a text encoder carries the adapter too
+                    if id(m) in side_ids:
+                        continue
+                    return None  # an adapter outside denoisers (and outside kept text encoders)
                 terms = _peft_terms(m)
                 if terms is None:
                     return None
@@ -263,6 +394,8 @@ def plan(pipe: Any, denoisers: list) -> Optional[list]:
         for adapter in adapters:
             base = adapter.wrapper.get_base_layer()
             if id(base) not in ids:
+                if id(base) in side_ids:
+                    continue
                 return None
             w1 = getattr(adapter.wrapper, adapter.prefix + "_w1").detach()
             w2 = getattr(adapter.wrapper, adapter.prefix + "_w2").detach()
@@ -282,7 +415,12 @@ def plan(pipe: Any, denoisers: list) -> Optional[list]:
     if not layers:
         return None
     for entry in layers.values():
-        if not _mergeable_module(entry.module) or _weight_kind(entry.module.weight) is None:
+        if not _mergeable_module(entry.module):
+            return None
+        kind = _weight_kind(entry.module.weight)
+        if kind is None:
+            return None
+        if any(t.kind == "conv" for t in entry.terms) and kind != "dense":
             return None
     return list(layers.values())
 
@@ -383,7 +521,7 @@ def _linears(denoisers: list) -> dict:
         (i, n): m
         for i, d in enumerate(denoisers)
         for n, m in d.named_modules()
-        if isinstance(m, torch.nn.Linear)
+        if isinstance(m, (torch.nn.Linear, torch.nn.Conv2d))
     }
 
 
@@ -393,6 +531,8 @@ def merge(
     weights: dict,
     device: Any,
     logger: Any = None,
+    *,
+    keep_side_adapters: bool = False,
 ) -> bool:
     if not enabled() or merged(pipe):
         return False
@@ -401,7 +541,7 @@ def merge(
     names = list(weights)
     try:
         lora_files.set_adapter_weights(pipe, names, [1.0] * len(names))
-        layers = plan(pipe, denoisers)
+        layers = plan(pipe, denoisers, keep_side_adapters = keep_side_adapters)
     finally:
         lora_files.set_adapter_weights(pipe, names, [weights[n] for n in names])
     if layers is None or not _host_room(layers):
@@ -421,7 +561,12 @@ def merge(
                 "diffusion.lora_merge: merge failed, keeping the adapter layers: %s", exc
             )
         return False
-    lora_files.unload_adapters(pipe, keep_changes = True)
+    if keep_side_adapters:
+        _unload_denoiser_adapters(pipe, denoisers)
+        if names:
+            _set_side_adapter_weights(pipe, weights, include_names = names)
+    else:
+        lora_files.unload_adapters(pipe, keep_changes = True)
     setattr(
         pipe,
         _MERGED_ATTR,
@@ -431,6 +576,7 @@ def merge(
             "device": device,
             "denoisers": denoisers,
             "linears": _linears(denoisers),
+            "keep_side_adapters": bool(keep_side_adapters),
         },
     )
     if logger is not None:
@@ -440,6 +586,22 @@ def merge(
             len(layers),
         )
     return True
+
+
+def release(pipe: Any) -> None:
+    """Drop host backups and merged-LoRA state before the pipeline is freed."""
+    if pipe is None:
+        return
+    state = getattr(pipe, "__dict__", {}).pop(_MERGED_ATTR, None)
+    if not isinstance(state, dict):
+        return
+    for entry in state.get("layers") or ():
+        try:
+            entry.backup.clear()
+            entry.terms.clear()
+        except Exception:  # noqa: BLE001 - teardown is best-effort
+            pass
+    state.clear()
 
 
 def _check_terms(name: str, terms: list, shape: tuple) -> None:
@@ -521,10 +683,23 @@ def _live_device(state: dict) -> Any:
     return state["device"]
 
 
+_ROLLBACK_DIRTY_KEY = "rollback_dirty"
+
+
+def rollback_dirty(pipe: Any) -> bool:
+    """True if a failed reweight could not cleanly restore base weights, RAM copies, or side adapters."""
+    state = getattr(pipe, _MERGED_ATTR, None)
+    return isinstance(state, dict) and bool(state.get(_ROLLBACK_DIRTY_KEY))
+
+
 def set_weights(pipe: Any, weights: dict) -> bool:
     state = getattr(pipe, _MERGED_ATTR, None)
     if state is None:
         return False
+    if state.get(_ROLLBACK_DIRTY_KEY):
+        raise LoraMergeError(
+            "previous LoRA rollback could not restore every component cleanly; reload the model"
+        )
     from . import diffusion_lora_changes as lora_changes
     from .video_lora_diffs import ram_copies
 
@@ -545,17 +720,43 @@ def set_weights(pipe: Any, weights: dict) -> bool:
         only = {i for i in {*before, *after} if before.get(i) != after.get(i)}
         live = {i: v for i, v in live.items() if i in only}
     copies = [ram_copies(d) for d in state["denoisers"]]
-    _restore(layers, only, live)
+    prev_weights = dict(state["weights"])
+    keep_side = bool(state.get("keep_side_adapters"))
     try:
+        _restore(layers, only, live)
         _apply(layers, weights, device, live)
         lora_changes.set_weights(pipe, weights)
+        if keep_side:
+            _set_side_adapter_weights(pipe, weights, include_names = prev_weights.keys())
+        _copy_to_ram(layers, copies, only)
     except Exception:
-        _restore(layers)
-        _copy_to_ram(layers, copies)
-        state["weights"] = {}
-        lora_changes.set_weights(pipe, {})
+        # Run each rollback step independently so one persistent failure never skips another.
+        clean = True
+        try:
+            _restore(layers)
+        except Exception:  # noqa: BLE001 - continue cleaning remaining components
+            clean = False
+        try:
+            _copy_to_ram(layers, copies)
+        except Exception:  # noqa: BLE001 - continue cleaning remaining components
+            clean = False
+        try:
+            lora_changes.set_weights(pipe, {})
+        except Exception:  # noqa: BLE001 - continue cleaning remaining components
+            clean = False
+        if keep_side:
+            try:
+                _set_side_adapter_weights(
+                    pipe, {}, include_names = (*prev_weights.keys(), *weights.keys())
+                )
+            except Exception:  # noqa: BLE001 - mark dirty rather than silently claiming zero
+                clean = False
+        if clean:
+            state["weights"] = {}
+            state.pop(_ROLLBACK_DIRTY_KEY, None)
+        else:
+            state[_ROLLBACK_DIRTY_KEY] = True
         raise
-    _copy_to_ram(layers, copies, only)
     state["weights"] = dict(weights)
     return True
 
@@ -627,15 +828,20 @@ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
     if any(map(_offload_groups, denoisers)):
         return False
     old, device, layers, back = state["layers"], _live_device(state), [], []
+    keep_side = bool(state.get("keep_side_adapters"))
+    if keep_side and _side_encoders_have_adapters_or_hooks(pipe, _offload_groups):
+        return False
     # the old set's norm and bias changes leave with it, and come back when the new set fails
     lora_changes.set_weights(pipe, {})
     changes = pipe.__dict__.pop(lora_changes._STATE_ATTR, None)
     try:
         # first: a loader may compare the file with the base weights
         _restore(old, merging = range(len(old)))
+        if keep_side:
+            lora_files.unload_adapters(pipe, keep_changes = True)
         attach()
         lora_files.set_adapter_weights(pipe, list(weights), [1.0] * len(weights))
-        layers = plan(pipe, denoisers) or []
+        layers = plan(pipe, denoisers, keep_side_adapters = keep_side) or []
         backups = {id(e.module): e.backup for e in old}
         added = [e for e in layers if id(e.module) not in backups]
         if not layers or not all(
@@ -647,7 +853,12 @@ def replace(pipe: Any, denoisers: list, weights: dict, attach: Any) -> bool:
         if added and not _host_room(added):
             raise LoraMergeError("no RAM for the original weights of the layers these adapters add")
         # before the merge: their card memory is free again
-        lora_files.unload_adapters(pipe, keep_changes = True)
+        if keep_side:
+            _unload_denoiser_adapters(pipe, denoisers)
+            if weights:
+                _set_side_adapter_weights(pipe, weights, include_names = weights.keys())
+        else:
+            lora_files.unload_adapters(pipe, keep_changes = True)
         for entry in layers:
             entry.backup = backups.get(id(entry.module)) or {}
             if not entry.backup:

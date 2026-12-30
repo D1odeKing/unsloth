@@ -948,10 +948,32 @@ def _quant_build_label(state: Any) -> str:
     return quant.upper() if quant else "quantized"
 
 
+def _merged_denoiser_resident(state: Any, pipe: Any) -> bool:
+    """Whether merged denoiser weights stay resident on the card (all-resident, or resident denoiser beside streamed TEs)."""
+    policy = getattr(state, "offload_policy", OFFLOAD_NONE)
+    if policy == OFFLOAD_NONE:
+        return True
+    if policy != OFFLOAD_GROUP:
+        return False
+    if getattr(state, "denoiser_resident", False):
+        return not _denoiser_hooked(pipe)
+    plan = getattr(pipe, "_unsloth_applied_plan", None) or getattr(state, "memory_plan", None)
+    return (
+        plan is not None
+        and plan_keeps_transformer_resident(plan)
+        and not _denoiser_hooked(pipe)
+    )
+
+
 def _remerge_quant_loras(state: Any, pipe: Any, updated: tuple) -> bool:
     if not lora_quant_merge.merged(pipe):
         return False
-    if getattr(state, "offload_policy", OFFLOAD_NONE) != OFFLOAD_NONE:
+    if lora_quant_merge.rollback_dirty(pipe):
+        raise LoraReloadRequiredError(
+            "A previous LoRA weight change could not restore every component cleanly, so the model "
+            "must be reloaded before generating again. " + LORA_RELOAD_REMEDY
+        )
+    if not _merged_denoiser_resident(state, pipe):
         raise LoraReloadRequiredError(
             "This load's LoRA adapters are merged into weights that are now offloaded, so their weights are fixed "
             "until the model is reloaded. " + LORA_RELOAD_REMEDY
@@ -959,13 +981,20 @@ def _remerge_quant_loras(state: Any, pipe: Any, updated: tuple) -> bool:
     try:
         lora_quant_merge.set_weights(pipe, {n: w for (n, _p, w) in updated})
     except Exception as exc:
-        # set_weights left the base weights: record that, so the next request merges again.
-        pipe._unsloth_loras = tuple((n, p, 0.0) for (n, p, _w) in updated)
+        cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
         invalidate_cfg_replica(pipe, "the LoRA adapters changed", logger)
+        if lora_quant_merge.rollback_dirty(pipe):
+            raise LoraReloadRequiredError(
+                f"Could not apply the new LoRA weights ({exc}) and rollback could not confirm every "
+                "component returned to base weights. " + LORA_RELOAD_REMEDY
+            ) from exc
+        # set_weights left the base weights cleanly: record that, so the next request merges again.
+        pipe._unsloth_loras = tuple((n, p, 0.0) for (n, p, _w) in updated)
         raise ValueError(
             f"Could not apply the new LoRA weights ({exc}); the adapters are off until the next change."
         ) from exc
     pipe._unsloth_loras = updated
+    cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
     invalidate_cfg_replica(pipe, "the LoRA adapters changed", logger)
     return True
 
@@ -2711,6 +2740,7 @@ class _LoadState:
     cpu_offload: bool
     display_repo_id: Optional[str] = None
     offload_policy: str = OFFLOAD_NONE
+    denoiser_resident: bool = False
     # The caller's base_repo before the companion remap: the only name a generic KV file's weights go by.
     checkpoint_base: Optional[str] = None
     vae_tiling: bool = False
@@ -3279,9 +3309,13 @@ def _generation_defaults_for(
 def _lora_fuse_dits(pipe: Any) -> list:
     from .diffusion_autoopt import targets as _targets
     try:
-        return list(_targets.denoiser_dits(pipe))
-    except Exception:  # noqa: BLE001 - no DiT: the U-Net alone
-        return []
+        dits = list(_targets.denoiser_dits(pipe))
+        if dits:
+            return dits
+    except Exception:  # noqa: BLE001 - no DiT: fall back to U-Net
+        pass
+    unet = getattr(pipe, "unet", None)
+    return [unet] if unet is not None else []
 
 
 def _adaln_before_loras(state: Any, pipe: Any, desired: Any, log: Any) -> None:
@@ -17399,6 +17433,59 @@ class DiffusionBackend:
                                             transformer_quant_engaged = scheme
                                             transformer_quant_decline = None
                                             plan = replanned
+                                            if _has_active_lora(loras):
+                                                from .diffusion_torchao_patches import (
+                                                    install_peft_torchao_dispatch_guard,
+                                                )
+
+                                                install_peft_torchao_dispatch_guard()
+                                                baked = self._resolve_lora_set(
+                                                    [(i, w) for (i, w) in loras if w != 0],
+                                                    family = getattr(fam, "name", None),
+                                                    hf_token = hf_token,
+                                                )
+                                                _record_lora_files(pipe, baked)
+                                                for name, path, _weight in baked:
+                                                    lora_files.load_adapter(
+                                                        pipe,
+                                                        path,
+                                                        name,
+                                                        getattr(fam, "name", None),
+                                                    )
+                                                lora_files.set_adapter_weights(
+                                                    pipe,
+                                                    [n for (n, _p, _w) in baked],
+                                                    [w for (_n, _p, w) in baked],
+                                                )
+                                                merged_unet = lora_quant_merge.merge(
+                                                    pipe,
+                                                    _lora_fuse_dits(pipe),
+                                                    {n: w for (n, _p, w) in baked},
+                                                    getattr(target, "device", "cuda"),
+                                                    logger,
+                                                    keep_side_adapters = True,
+                                                )
+                                                if not merged_unet:
+                                                    try:
+                                                        lora_files.unload_adapters(pipe)
+                                                    except Exception:  # noqa: BLE001
+                                                        pass
+                                                    pipe = None
+                                                    try:
+                                                        clear_gpu_cache()
+                                                    except Exception:  # noqa: BLE001
+                                                        pass
+                                                    raise RuntimeError(
+                                                        f"transformer_quant='{transformer_quant_pinned}': "
+                                                        "the requested LoRA adapters could not be merged "
+                                                        "into the int8 U-Net (insufficient host RAM or an "
+                                                        "unsupported adapter layer), and the U-Net is already "
+                                                        "quantized. Reload with Precision set to Off."
+                                                    )
+                                                else:
+                                                    pipe._unsloth_loras = baked
+                                                    pipe._unsloth_loras_baked = True
+                                                    _record_baked_lora_specs(pipe, loras)
                                         else:
                                             unet_mod = getattr(pipe, "unet", None)
                                             if unet_mod is not None and transformer_is_quantised(
@@ -18649,6 +18736,13 @@ class DiffusionBackend:
                         kind = kind,
                         cpu_offload = effective_policy != OFFLOAD_NONE,
                         offload_policy = effective_policy,
+                        denoiser_resident = effective_policy == OFFLOAD_NONE
+                        or (
+                            effective_policy == OFFLOAD_GROUP
+                            and plan_keeps_transformer_resident(
+                                getattr(pipe, "_unsloth_applied_plan", None) or plan
+                            )
+                        ),
                         calibrated_placement = plan_is_calibrated(plan),
                         vae_tiling = effective_tiling,
                         memory_mode = plan_memory_mode(plan),
@@ -22461,6 +22555,11 @@ class DiffusionBackend:
         cancel: threading.Event,
     ) -> None:
         """Quantized builds bake adapters before quantize_: weights can change (0 = off), new ones need a reload."""
+        if lora_quant_merge.rollback_dirty(pipe):
+            raise LoraReloadRequiredError(
+                "A previous LoRA weight change could not restore every component cleanly, so the model "
+                "must be reloaded before generating again. " + LORA_RELOAD_REMEDY
+            )
         if not quant_baked:
             if not specs:
                 return
@@ -22559,10 +22658,7 @@ class DiffusionBackend:
     ) -> bool:
         """Other adapters on a single file whose adapters are merged into its weights: the kept originals come back and
         the new set is merged in place, bit-equal to a reload with it. False, with the old set merged: reload."""
-        if (
-            not lora_quant_merge.merged(pipe)
-            or getattr(state, "offload_policy", OFFLOAD_NONE) != OFFLOAD_NONE
-        ):
+        if not lora_quant_merge.merged(pipe) or not _merged_denoiser_resident(state, pipe):
             return False
         _refuse_weight_change_on_streamed_graph(state)
         family = getattr(state.family, "name", None)
@@ -26664,6 +26760,7 @@ class DiffusionBackend:
         # Before clear_gpu_cache(), or the graph pool stays reserved for the life of the process.
         cuda_graph.uninstall_all(state.cuda_graphs, flush = False)
         uninstall_static_step_skip(state.pipe)
+        lora_quant_merge.release(state.pipe)
         prompt_cache.release(state.pipe)
         if getattr(state.family, "name", None) == MINIMAX_H3_IMAGE_FAMILY_NAME:
             try:

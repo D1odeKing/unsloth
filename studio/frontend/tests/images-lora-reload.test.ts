@@ -199,3 +199,42 @@ test("without a loaded model the page names the kept LoRAs and can drop them", (
   assert.equal(waitingLorasNote([{ id: "a/tarot", weight: 1 }, { id: "ink", weight: 0.5 }]), "LoRAs still selected: tarot, ink");
   assert.match(readSrc("features/images/images-page.tsx"), /\{loraWaitNote && \([\s\S]{0,500}onClick=\{\(\) => setLoras\(\[\]\)\}/);
 });
+
+test("SDXL int8 U-Net allows in-place weight changes and removal, and reloads only for unseen adapters", () => {
+  const sdxlInt8 = (baked: Array<{ id: string; weight: number }> = []) => ({
+    loaded: true,
+    family: "sdxl",
+    model_kind: "single_file",
+    dtype: "bfloat16",
+    offload_policy: "group",
+    denoiser_offload: "resident",
+    transformer_quant: "int8",
+    speed_optims: ["compiled", "cuda_graph", "int8_gemm"],
+    supports_lora: true,
+    baked_lora_specs: baked,
+  });
+  const loaded = sdxlInt8([{ id: "style.safetensors", weight: 0.8 }]);
+  assert.equal(bakesLorasAtLoad(loaded), true);
+  // 1. Same weight -> no reload
+  assert.equal(loraReloadReason(loaded, [{ id: "style.safetensors", weight: 0.8 }]), null);
+  // 2. Reweight -> in-place remerge, no reload
+  assert.equal(loraReloadReason(loaded, [{ id: "style.safetensors", weight: 0.35 }]), null);
+  // 3. Remove (empty or 0 weight) -> exact restore, no reload
+  assert.equal(loraReloadReason(loaded, []), null);
+  assert.equal(loraReloadReason(loaded, [{ id: "style.safetensors", weight: 0 }]), null);
+  // 4. Add unfamiliar adapter -> triggers reload
+  assert.match(
+    loraReloadReason(loaded, [{ id: "style.safetensors", weight: 0.5 }, { id: "unseen.safetensors", weight: 0.7 }]) ?? "",
+    /INT8 build takes LoRAs only when it loads/,
+  );
+  // 5. Unseen adapter on group-offload SDXL (streamed TEs) triggers a clean reload;
+  //    when no adapters were baked at load, any LoRA also triggers a reload.
+  assert.match(
+    loraReloadReason(loaded, [{ id: "unseen.safetensors", weight: 0.7 }]) ?? "",
+    /INT8 build takes LoRAs only when it loads/,
+  );
+  assert.match(
+    loraReloadReason(sdxlInt8([]), [{ id: "unseen.safetensors", weight: 0.7 }]) ?? "",
+    /INT8 build takes LoRAs only when it loads/,
+  );
+});

@@ -129,7 +129,16 @@ def test_unet_quant_refusal_gates(monkeypatch):
     assert "fp8" in (tq.unet_quant_refusal(sdxl, target, "fp8", kind = "single_file") or "")
     assert "nvfp4" in (tq.unet_quant_refusal(sdxl, target, "nvfp4", kind = "single_file") or "")
     assert "sd15" in (tq.unet_quant_refusal(other_unet, target, "int8", kind = "single_file") or "")
-    assert "LoRA" in (tq.unet_quant_refusal(sdxl, target, "int8", kind = "single_file", lora = True) or "")
+    # LoRA is allowed when quantized LoRA merging is enabled, and refused when disabled.
+    from core.inference import diffusion_lora_quant_merge as lora_quant_merge
+
+    monkeypatch.delenv(lora_quant_merge.MERGE_ENV, raising = False)
+    assert tq.unet_quant_refusal(sdxl, target, "int8", kind = "single_file", lora = True) is None
+    monkeypatch.setenv(lora_quant_merge.MERGE_ENV, "0")
+    assert "LoRA" in (
+        tq.unet_quant_refusal(sdxl, target, "int8", kind = "single_file", lora = True) or ""
+    )
+    monkeypatch.delenv(lora_quant_merge.MERGE_ENV, raising = False)
 
     # Kill switch
     monkeypatch.setenv(tq.UNET_INT8_ENV, "0")
@@ -414,3 +423,97 @@ def test_precision_offers_reflect_cached_torchao_import_failure_after_preflight(
     finally:
         dp.torchao_quantize_importable.cache_clear()
         dp._TORCHAO_QUANTIZE_IMPORTABLE_RESULT = None
+
+
+def test_resident_group_unet_load_state_remerges_resets_graphs_and_releases_on_unload(monkeypatch):
+    """P3.1 + PR 3 nits: normal OFFLOAD_GROUP resident-U-Net _LoadState (pipe._unsloth_applied_plan is None)
+    allows reweight, removal (0.0), and reactivation, resets CUDA graphs & CFG replica on success/failure,
+    and releases merge backups on backend unload."""
+    from core.inference import diffusion_lora_quant_merge as qm
+    from core.inference import diffusion_memory as dm
+
+    peft = pytest.importorskip("peft")
+
+    class _StrictPipe:
+        def __init__(self, unet):
+            self.unet = unet
+            self._unsloth_applied_plan = None  # normal successful apply_memory_plan leaves this None!
+            self._unsloth_loras = (("s", "/tmp/s.safetensors", 0.5),)
+            self._unsloth_loras_baked = True
+
+        @property
+        def components(self):
+            return {"unet": self.unet}
+
+        def set_adapters(self, names, adapter_weights = None):
+            for m in self.unet.modules():
+                if hasattr(m, "set_scale"):
+                    for n, w in zip(names, adapter_weights):
+                        m.set_scale(n, w)
+
+        def unload_lora_weights(self):
+            pass
+
+    unet = torch.nn.Module()
+    unet.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, padding = 1, bias = False).to(torch.bfloat16)
+    orig = unet.conv.weight.detach().clone()
+    pipe = _StrictPipe(unet)
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet,
+        "s",
+    )
+    assert qm.merge(pipe, [unet], {"s": 0.5}, "cpu", keep_side_adapters = True)
+
+    # Normal resident-U-Net group placement sets denoiser_resident=True while _unsloth_applied_plan stays None.
+    plan = dm.MemoryPlan(
+        requested_mode = "auto",
+        offload_policy = dm.OFFLOAD_GROUP,
+        vae_tiling = True,
+        vae_slicing = False,
+        device_memory = dm.DeviceMemory("cuda", "cuda", "discrete_vram", 7_106, 8_188),
+        stream_text_encoders = True,
+        stream_transformer = False,
+        estimates = {},
+    )
+    assert dm.plan_keeps_transformer_resident(plan)
+    state = d._LoadState(
+        pipe = pipe,
+        family = detect_family("stabilityai/stable-diffusion-xl-base-1.0"),
+        repo_id = "sdxl.safetensors",
+        base_repo = "stabilityai/stable-diffusion-xl-base-1.0",
+        device = "cuda",
+        dtype = "bfloat16",
+        cpu_offload = True,
+        offload_policy = dm.OFFLOAD_GROUP,
+        denoiser_resident = dm.plan_keeps_transformer_resident(plan),
+        transformer_quant = "int8",
+        cuda_graphs = (object(),),
+    )
+    assert d._merged_denoiser_resident(state, pipe) is True
+
+    graph_resets = []
+    cfg_invalidations = []
+    monkeypatch.setattr(d.cuda_graph, "reset_all", lambda graphs: graph_resets.append(len(graphs)))
+    monkeypatch.setattr(d, "invalidate_cfg_replica", lambda p, why, log: cfg_invalidations.append(why))
+
+    # Reweight, remove (0.0), and reactivate all succeed without reload.
+    assert d._remerge_quant_loras(state, pipe, (("s", "/tmp/s.safetensors", 0.9),)) is True
+    assert d._remerge_quant_loras(state, pipe, (("s", "/tmp/s.safetensors", 0.0),)) is True
+    assert torch.equal(unet.conv.weight.detach(), orig)
+    assert d._remerge_quant_loras(state, pipe, (("s", "/tmp/s.safetensors", 0.4),)) is True
+    assert not torch.equal(unet.conv.weight.detach(), orig)
+    assert len(graph_resets) == 3 and len(cfg_invalidations) == 3
+
+    # Failure path also resets CUDA graphs and invalidates CFG replica.
+    monkeypatch.setattr(qm, "set_weights", lambda p, w: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(ValueError, match = "Could not apply"):
+        d._remerge_quant_loras(state, pipe, (("s", "/tmp/s.safetensors", 0.7),))
+    assert len(graph_resets) == 4 and len(cfg_invalidations) == 4
+    assert pipe._unsloth_loras == (("s", "/tmp/s.safetensors", 0.0),)
+
+    # Actual backend unload releases host backups.
+    backend = d.DiffusionBackend()
+    backend._state = state
+    backend._unload_locked()
+    assert not qm.merged(pipe)

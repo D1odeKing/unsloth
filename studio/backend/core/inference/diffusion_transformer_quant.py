@@ -1311,9 +1311,13 @@ def unet_quant_refusal(
     if kind is not None and kind not in ("single_file", "pipeline"):
         return f"U-Net int8 applies to single-file and pipeline loads, not a '{kind}' load"
     if lora:
-        return (
-            "U-Net int8 does not carry LoRA adapters yet; load without adapters or with Precision set to Off"
-        )
+        from . import diffusion_lora_quant_merge as lora_quant_merge
+
+        if not lora_quant_merge.enabled():
+            return (
+                f"U-Net int8 with LoRA adapters requires quantized LoRA merging ({lora_quant_merge.MERGE_ENV}=1); "
+                "enable it or load with Precision set to Off"
+            )
     if not dense_transformer_supported(target):
         return dense_transformer_unsupported_reason(target)
     cap = getattr(target, "capability", None)

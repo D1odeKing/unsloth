@@ -336,3 +336,354 @@ def test_group_offload_can_move_a_quantized_files_weight_under_an_adapter(kind):
     torch.utils.swap_tensors(
         weight, torch.nn.Parameter(weight.detach().clone(), requires_grad = False)
     )
+
+
+def test_conv2d_locon_merges_into_dense_conv_and_restores_exact_weights():
+    peft = pytest.importorskip("peft")
+
+    class _UnetWithConv(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(7)
+            self.conv = torch.nn.Conv2d(16, 24, kernel_size = 3, padding = 1, bias = False).to(
+                torch.bfloat16
+            )
+
+    class _UnetPipe:
+        def __init__(self, unet):
+            self.unet = unet
+            self.text_encoder = torch.nn.ModuleDict(
+                {"proj": torch.nn.Linear(16, 16, bias = False).to(torch.bfloat16)}
+            )
+
+        @property
+        def components(self):
+            return {"unet": self.unet, "text_encoder": self.text_encoder}
+
+        def set_adapters(self, names, adapter_weights = None):
+            for comp in (self.unet, self.text_encoder):
+                for m in comp.modules():
+                    if hasattr(m, "set_scale"):
+                        for n, w in zip(names, adapter_weights):
+                            m.set_scale(n, w)
+
+        def unload_lora_weights(self):
+            raise AssertionError("keep_side_adapters=True must not unload text-encoder adapters")
+
+    unet = _UnetWithConv()
+    pipe = _UnetPipe(unet)
+    orig_conv = unet.conv.weight.detach().clone()
+    x = torch.randn(1, 16, 8, 8, dtype = torch.bfloat16)
+
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet,
+        "s",
+    )
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 2, lora_alpha = 4, target_modules = ["proj"], init_lora_weights = False),
+        pipe.text_encoder,
+        "s",
+    )
+    # Reference PEFT output at weight 0.75 before merge.
+    pipe.set_adapters(["s"], [0.75])
+    with torch.no_grad():
+        ref_out = unet.conv(x).float()
+
+    assert qm.merge(pipe, [unet], {"s": 0.75}, "cpu", keep_side_adapters = True)
+    # U-Net Conv2d PEFT wrapper and peft_config are removed; text-encoder PEFT wrapper stays attached and scaled!
+    assert type(unet.conv) is torch.nn.Conv2d
+    assert not hasattr(unet, "peft_config")
+    assert hasattr(pipe.text_encoder["proj"], "lora_A")
+    assert pipe.text_encoder["proj"].scaling["s"] == pytest.approx(0.75 * 2.0)
+
+    with torch.no_grad():
+        merged_out = unet.conv(x).float()
+    assert (merged_out - ref_out).norm() / ref_out.norm() < 0.01
+
+    # Weight zero restores exact original Conv2d weights and scales text encoder to 0.
+    assert qm.set_weights(pipe, {"s": 0.0})
+    assert torch.equal(unet.conv.weight.detach(), orig_conv)
+    assert pipe.text_encoder["proj"].scaling["s"] == pytest.approx(0.0)
+
+    # In-place replace declines cleanly when side text-encoder adapters are active (requires reload).
+    assert not qm.replace(pipe, [unet], {"other": 1.0}, lambda: None)
+    assert hasattr(pipe.text_encoder["proj"], "lora_A")
+
+    # Release clears host backups and state.
+    qm.release(pipe)
+    assert not qm.merged(pipe)
+
+
+def test_conv2d_refuses_grouped_conv_and_non_1x1_b_factor():
+    peft = pytest.importorskip("peft")
+
+    class _Grouped(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, groups = 2, bias = False).to(
+                torch.bfloat16
+            )
+
+    net = _Grouped()
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 2, lora_alpha = 2, target_modules = ["conv"], init_lora_weights = False),
+        net,
+        "g",
+    )
+    pipe = _Pipe(net)
+    assert qm.plan(pipe, [net]) is None
+
+    # Non-1x1 B factor on a groups=1 Conv2d is also refused cleanly.
+    class _OddB(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base_layer = torch.nn.Conv2d(8, 8, kernel_size = 3, bias = False).to(torch.bfloat16)
+            self.lora_A = torch.nn.ModuleDict({"a": torch.nn.Conv2d(8, 2, kernel_size = 3, bias = False)})
+            self.lora_B = torch.nn.ModuleDict({"a": torch.nn.Conv2d(2, 8, kernel_size = 3, bias = False)})
+            self.scaling = {"a": 1.0}
+            self.active_adapters = ["a"]
+            self.fan_in_fan_out = False
+
+        def get_base_layer(self):
+            return self.base_layer
+
+    assert qm._peft_terms(_OddB()) is None
+
+
+def test_keep_side_adapters_handles_unet_only_and_mixed_under_strict_diffusers_set_adapters():
+    """P3.2: real Diffusers set_adapters raises ValueError if any passed adapter name no longer exists."""
+    peft = pytest.importorskip("peft")
+
+    class _StrictPipe:
+        def __init__(self, unet):
+            self.unet = unet
+            self.text_encoder = torch.nn.ModuleDict(
+                {"proj": torch.nn.Linear(16, 16, bias = False).to(torch.bfloat16)}
+            )
+            self.set_calls = []
+
+        @property
+        def components(self):
+            return {"unet": self.unet, "text_encoder": self.text_encoder}
+
+        def _active_names(self):
+            found = set()
+            for comp in (self.unet, self.text_encoder):
+                for m in comp.modules():
+                    la = getattr(m, "lora_A", None)
+                    if la is not None:
+                        found.update(la.keys())
+            return found
+
+        def set_adapters(self, names, adapter_weights = None):
+            existing = self._active_names()
+            missing = [n for n in names if n not in existing]
+            if missing:
+                raise ValueError(f"Adapter(s) {missing} not found in active components ({existing})")
+            self.set_calls.append((list(names), list(adapter_weights)))
+            for comp in (self.unet, self.text_encoder):
+                for m in comp.modules():
+                    if hasattr(m, "set_scale"):
+                        for n, w in zip(names, adapter_weights):
+                            if n in getattr(m, "lora_A", {}):
+                                m.set_scale(n, w)
+
+        def unload_lora_weights(self):
+            raise AssertionError("keep_side_adapters=True must not call unload_lora_weights")
+
+    # Case 1: U-Net-only LoRA (no text_encoder layers at all).
+    unet_only = torch.nn.Module()
+    unet_only.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, padding = 1, bias = False).to(torch.bfloat16)
+    orig_only = unet_only.conv.weight.detach().clone()
+    pipe1 = _StrictPipe(unet_only)
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet_only,
+        "u_only",
+    )
+    assert qm.merge(pipe1, [unet_only], {"u_only": 0.8}, "cpu", keep_side_adapters = True)
+    assert qm.set_weights(pipe1, {"u_only": 0.0})
+    assert torch.equal(unet_only.conv.weight.detach(), orig_only)
+    assert qm.set_weights(pipe1, {"u_only": 0.5})
+    assert not torch.equal(unet_only.conv.weight.detach(), orig_only)
+
+    # Case 2: Mixed multi-adapter set: 'a' targets U-Net only, 'b' targets U-Net + text_encoder.
+    unet_mix = torch.nn.Module()
+    unet_mix.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, padding = 1, bias = False).to(torch.bfloat16)
+    pipe2 = _StrictPipe(unet_mix)
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet_mix,
+        "a",
+    )
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet_mix,
+        "b",
+    )
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 2, lora_alpha = 4, target_modules = ["proj"], init_lora_weights = False),
+        pipe2.text_encoder,
+        "b",
+    )
+    assert qm.merge(pipe2, [unet_mix], {"a": 0.6, "b": 0.4}, "cpu", keep_side_adapters = True)
+    # Post-merge set_adapters call must include ONLY 'b' (not 'a').
+    assert pipe2.set_calls[-1] == (["b"], [0.4])
+    assert qm.set_weights(pipe2, {"a": 0.2, "b": 0.9})
+    assert pipe2.set_calls[-1] == (["b"], [0.9])
+    assert qm.set_weights(pipe2, {"a": 0.0, "b": 0.0})
+    assert pipe2.set_calls[-1] == (["b"], [0.0])
+
+
+def test_set_weights_rolls_back_unet_and_side_encoders_on_side_adapter_failure():
+    """P3.3: if side text-encoder scaling raises after U-Net remerge, both U-Net and TE roll back cleanly."""
+    peft = pytest.importorskip("peft")
+
+    class _FlakyPipe:
+        def __init__(self, unet):
+            self.unet = unet
+            self.text_encoder = torch.nn.ModuleDict(
+                {"proj": torch.nn.Linear(16, 16, bias = False).to(torch.bfloat16)}
+            )
+            self.fail_on_nonzero = False
+
+        @property
+        def components(self):
+            return {"unet": self.unet, "text_encoder": self.text_encoder}
+
+        def set_adapters(self, names, adapter_weights = None):
+            if self.fail_on_nonzero and any(w != 0.0 for w in adapter_weights):
+                raise RuntimeError("simulated text-encoder set_adapters failure")
+            for comp in (self.unet, self.text_encoder):
+                for m in comp.modules():
+                    if hasattr(m, "set_scale"):
+                        for n, w in zip(names, adapter_weights):
+                            if n in getattr(m, "lora_A", {}):
+                                m.set_scale(n, w)
+
+        def unload_lora_weights(self):
+            raise AssertionError("keep_side_adapters=True must not call unload_lora_weights")
+
+    unet = torch.nn.Module()
+    unet.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, padding = 1, bias = False).to(torch.bfloat16)
+    orig_conv = unet.conv.weight.detach().clone()
+    pipe = _FlakyPipe(unet)
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet,
+        "s",
+    )
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 2, lora_alpha = 4, target_modules = ["proj"], init_lora_weights = False),
+        pipe.text_encoder,
+        "s",
+    )
+    assert qm.merge(pipe, [unet], {"s": 0.5}, "cpu", keep_side_adapters = True)
+    assert not torch.equal(unet.conv.weight.detach(), orig_conv)
+    assert pipe.text_encoder["proj"].scaling["s"] == pytest.approx(0.5 * 2.0)
+
+    pipe.fail_on_nonzero = True
+    with pytest.raises(RuntimeError, match = "simulated text-encoder"):
+        qm.set_weights(pipe, {"s": 0.9})
+
+    # Both U-Net weights and text-encoder scale rolled back cleanly to base/zero, matching state['weights'] == {}.
+    assert torch.equal(unet.conv.weight.detach(), orig_conv)
+    assert pipe.text_encoder["proj"].scaling["s"] == pytest.approx(0.0)
+    assert qm.merged_weights(pipe) == {}
+    assert qm.rollback_dirty(pipe) is False
+
+
+@pytest.mark.parametrize("failure", ["side", "restore", "ram"])
+def test_persistent_rollback_failures_require_reload_even_for_explicit_removal(monkeypatch, failure):
+    """An incomplete rollback must block both removal and reactivation until reload."""
+    import threading
+    from core.inference import diffusion as d
+
+    peft = pytest.importorskip("peft")
+
+    class _PersistentPipe:
+        def __init__(self, unet):
+            self.unet = unet
+            self.text_encoder = torch.nn.ModuleDict(
+                {"proj": torch.nn.Linear(16, 16, bias = False).to(torch.bfloat16)}
+            )
+            self.always_fail = False
+            self._unsloth_loras = (("s", "/tmp/s.safetensors", 0.5),)
+            self._unsloth_loras_baked = True
+
+        @property
+        def components(self):
+            return {"unet": self.unet, "text_encoder": self.text_encoder}
+
+        def set_adapters(self, names, adapter_weights = None):
+            if self.always_fail:
+                raise RuntimeError("persistent text-encoder failure")
+            for comp in (self.unet, self.text_encoder):
+                for m in comp.modules():
+                    if hasattr(m, "set_scale"):
+                        for n, w in zip(names, adapter_weights):
+                            if n in getattr(m, "lora_A", {}):
+                                m.set_scale(n, w)
+
+        def unload_lora_weights(self):
+            raise AssertionError("keep_side_adapters=True must not call unload_lora_weights")
+
+    unet = torch.nn.Module()
+    unet.conv = torch.nn.Conv2d(16, 16, kernel_size = 3, padding = 1, bias = False).to(torch.bfloat16)
+    original = unet.conv.weight.detach().clone()
+    pipe = _PersistentPipe(unet)
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 4, lora_alpha = 8, target_modules = ["conv"], init_lora_weights = False),
+        unet,
+        "s",
+    )
+    peft.inject_adapter_in_model(
+        peft.LoraConfig(r = 2, lora_alpha = 4, target_modules = ["proj"], init_lora_weights = False),
+        pipe.text_encoder,
+        "s",
+    )
+    assert qm.merge(pipe, [unet], {"s": 0.5}, "cpu", keep_side_adapters = True)
+    state = d._LoadState(
+        pipe = pipe,
+        family = None,
+        repo_id = "sdxl.safetensors",
+        base_repo = "stabilityai/stable-diffusion-xl-base-1.0",
+        device = "cuda",
+        dtype = "bfloat16",
+        cpu_offload = True,
+        offload_policy = d.OFFLOAD_GROUP,
+        denoiser_resident = True,
+        transformer_quant = "int8",
+    )
+    pipe.always_fail = failure == "side"
+    attempts = []
+
+    def fail_copy(*args, **kwargs):
+        attempts.append(True)
+        raise RuntimeError(f"persistent {failure} failure")
+
+    if failure == "restore":
+        monkeypatch.setattr(qm, "_restore", fail_copy)
+    elif failure == "ram":
+        monkeypatch.setattr(qm, "_copy_to_ram", fail_copy)
+    with pytest.raises(d.LoraReloadRequiredError):
+        d._remerge_quant_loras(state, pipe, (("s", "/tmp/s.safetensors", 0.9),))
+    if failure != "restore":
+        assert torch.equal(unet.conv.weight.detach(), original)
+    if failure != "side":
+        assert len(attempts) == 2
+        assert pipe.text_encoder["proj"].scaling["s"] == pytest.approx(0.0)
+    assert qm.rollback_dirty(pipe) is True
+    # Must NOT have falsely recorded 0.0 weights!
+    assert pipe._unsloth_loras == (("s", "/tmp/s.safetensors", 0.5),)
+    # Subsequent explicit removal (specs=[]) AND reactivation MUST both refuse with LoraReloadRequiredError.
+    backend = d.DiffusionBackend.__new__(d.DiffusionBackend)
+    with pytest.raises(d.LoraReloadRequiredError):
+        backend._adjust_baked_loras(
+            state, pipe, [], pipe._unsloth_loras, True, threading.Event()
+        )
+    with pytest.raises(d.LoraReloadRequiredError):
+        backend._adjust_baked_loras(
+            state, pipe, [("s", 0.5)], pipe._unsloth_loras, True, threading.Event()
+        )
